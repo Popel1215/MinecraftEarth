@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Klotzstreifzug</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#e8eef0;--fg:#17313a;--bar:#fff;--hi:#e8552d}
+@media(prefers-color-scheme:dark){:root{--bg:#10232a;--fg:#e8eef0;--bar:#193640;color-scheme:dark}}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
+header,nav,#inv{display:flex;gap:6px;padding:8px;background:var(--bar);align-items:center}
+header b{flex:1;font-size:18px}
+main{flex:1;position:relative;min-height:0}
+#map,#build{position:absolute;inset:0;touch-action:none}
+[hidden]{display:none!important}
+button{font:inherit;color:var(--fg);background:var(--bg);border:2px solid transparent;border-radius:6px;padding:8px 10px}
+button.on{border-color:var(--hi)}
+nav button{flex:1}
+#inv{overflow-x:auto}
+#inv button{white-space:nowrap}
+i{display:inline-block;width:14px;height:14px;margin-right:5px;vertical-align:-2px}
+#build{background:linear-gradient(#5fb0ee,#cdeeff 70%,#f6e7c4)}
+#build canvas{position:relative;display:block}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#inv img,#inv canvas{width:26px;height:26px;vertical-align:middle;margin-right:5px}
+.drop{width:34px;height:34px;filter:drop-shadow(0 6px 3px #0007);animation:bob 1.6s ease-in-out infinite alternate}
+@keyframes bob{to{transform:translateY(-7px)}}
+@media(prefers-reduced-motion:reduce){.drop{animation:none}}
+#msg{padding:6px 8px;font-size:14px}
+#quest,#stat{font-size:14px}
+#quest{padding:6px 8px;background:var(--bar)}
+#craft{position:absolute;left:8px;right:8px;bottom:8px;z-index:1000;background:var(--bar);padding:8px;border-radius:10px;display:grid;gap:6px;max-height:70%;overflow-y:auto;box-shadow:0 4px 16px #0006}
+.pet{font-size:32px;line-height:40px;text-align:center}
+#map{background:#8cbf6a repeating-linear-gradient(0deg,#0000 0 63px,#0001 63px 64px)}
+</style>
+</head>
+<body>
+<header><b>Klotzstreifzug</b><span id="stat"></span><button id="snd">🔊</button><button id="gps">GPS starten</button></header>
+<div id="msg">Starte GPS und tippe auf Blöcke in deinem Kreis, um sie zu sammeln.</div>
+<div id="quest"></div>
+<main>
+  <div id="craft" hidden></div>
+  <div id="map"></div>
+  <div id="build" hidden><video id="cam" playsinline muted hidden></video></div>
+</main>
+<div id="inv"></div>
+<nav><button id="tMap" class="on">Sammeln</button><button id="tBuild">Bauen</button><button id="tCraft">Rezepte</button><button id="del" hidden>Abbauen</button><button id="ar" hidden>AR an</button></nav>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const TYPES = {gras:['Gras','#5aa63c'],erde:['Erde','#8a5a33'],stein:['Stein','#8d9499'],holz:['Holz','#c28f4e'],
+  sand:['Sand','#e6d38a'],wasser:['Wasser','#3d8fd6'],gold:['Gold','#f2c022'],
+  ziegel:['Ziegel','#b5533c'],glas:['Glas','#bfe8f0'],lampe:['Lampe','#ffd873'],
+  kohle:['Kohle','#3a3a40'],diamant:['Diamant','#56d8d0'],bretter:['Bretter','#d9a85c'],steinziegel:['Steinziegel','#a2a8ac'],
+  sandstein:['Sandstein','#d8bd6e'],moos:['Moosstein','#6f8a62'],schnee:['Schnee','#f4f8fb'],eis:['Eis','#9fd4f5'],
+  buecher:['Bücherregal','#b98a4e'],tnt:['Knallkiste','#d23b2f'],regen:['Regenbogen','#b45cd6'],kristall:['Kristalllampe','#8ff5ee']};
+const SIZE = 12, REACH = 30;
+let save = {inv:{gras:5,holz:3}, world:{}};
+try { const d = JSON.parse(localStorage.getItem('klotz'));
+  if (d && d.inv && d.world) {
+    save = d;
+    for (const k in save.world) if (!TYPES[save.world[k]]) delete save.world[k];
+  } } catch(e) {}
+const store = () => { try { localStorage.setItem('klotz', JSON.stringify(save)); } catch(e) { say('Speichern nicht möglich.'); } };
+const say = t => $('msg').textContent = t;
+let sel = 'gras', removing = false;
+
+/* Eigene Pixel-Texturen */
+function tex(base, kind) {
+  const c = document.createElement('canvas'); c.width = c.height = 32;
+  const g = c.getContext('2d');
+  const px = (x,y,w,h,col) => { g.fillStyle = col; g.fillRect(x,y,w,h); };
+  px(0,0,32,32,base);
+  for (let x=0;x<32;x+=2) for (let y=0;y<32;y+=2) {
+    const r = Math.random(); px(x,y,2,2, r<0.5 ? `rgba(0,0,0,${r*0.35})` : `rgba(255,255,255,${(r-0.5)*0.3})`);
+  }
+  if (kind==='stein') for (let i=0;i<7;i++) px(Math.random()*26|0, Math.random()*30|0, 8, 2, '#0004');
+  if (kind==='holz') for (let y=0;y<32;y+=8) { px(0,y,32,2,'#0006'); px((y*3)%28,y,2,8,'#0005'); }
+  if (kind==='wasser') for (let y=4;y<32;y+=9) px((y*5)%20,y,12,2,'#fff8');
+  if (kind==='gold') for (let i=0;i<9;i++) px(Math.random()*28|0, Math.random()*28|0, 4, 4, '#fff6b0');
+  if (kind==='ziegel') for (let y=0;y<32;y+=8) { px(0,y,32,2,'#e8d5c4'); px((y%16)+6,y,2,8,'#e8d5c4'); px((y%16)+22,y,2,8,'#e8d5c4'); }
+  if (kind==='glas') { px(0,0,32,32,base); px(0,0,32,2,'#fff'); px(0,0,2,32,'#fff'); px(30,0,2,32,'#fff'); px(0,30,32,2,'#fff'); for (let i=6;i<16;i+=2) px(i,22-i,2,2,'#fff'); }
+  if (kind==='lampe') { px(8,8,16,16,'#fff6c8'); px(0,0,32,3,'#7a5a20'); px(0,29,32,3,'#7a5a20'); }
+  if (kind==='kohle') for (let i=0;i<8;i++) px(Math.random()*27|0, Math.random()*27|0, 5, 5, '#111');
+  if (kind==='diamant') for (let i=0;i<8;i++) px(Math.random()*28|0, Math.random()*28|0, 4, 4, '#eaffff');
+  if (kind==='bretter') for (let y=0;y<32;y+=8) px(0,y,32,2,'#0005');
+  if (kind==='steinziegel') for (let y=0;y<32;y+=16) { px(0,y,32,2,'#0007'); px(y+8,y,2,16,'#0007'); }
+  if (kind==='sandstein') { px(0,8,32,2,'#0003'); px(0,22,32,3,'#0003'); }
+  if (kind==='moos') for (let i=0;i<14;i++) px(Math.random()*26|0, Math.random()*28|0, 6, 4, '#3f7a35');
+  if (kind==='buecher') for (let y=3;y<32;y+=15) for (let x=2;x<30;x+=4) px(x,y,3,11,['#a33','#36a','#383','#dc3'][(x+y)%4]);
+  if (kind==='tnt') { px(0,11,32,10,'#f4ead5'); for (let x=4;x<30;x+=8) px(x,13,4,6,'#333'); }
+  if (kind==='regen') ['#e53935','#fb8c00','#fdd835','#43a047','#1e88e5','#8e24aa'].forEach((c,i) => px(0,i*5.4,32,6,c));
+  if (kind==='kristall') { for (let i=4;i<14;i+=4) { px(i,i,32-2*i,32-2*i,i%8 ? '#d9fffc' : '#56d8d0'); } }
+  if (kind==='seite') for (let x=0;x<32;x+=2) px(x,0,2,6+(Math.random()*6|0),'#5aa63c');
+  return c;
+}
+const ART = {};
+for (const [k,[,col]] of Object.entries(TYPES)) {
+  const top = tex(col,k), side = k==='gras' ? tex(TYPES.erde[1],'seite') : top;
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const g = c.getContext('2d'); g.imageSmoothingEnabled = false;
+  const face = (img,a,b,cc,d,e,f,shade) => { g.setTransform(a,b,cc,d,e,f); g.drawImage(img,0,0); g.fillStyle = `rgba(0,0,0,${shade})`; g.fillRect(0,0,32,32); };
+  face(top, .9375,.4688,-.9375,.4688,32,2, 0);
+  face(side, .9375,.4688,0,.9375,2,17, .2);
+  face(side, .9375,-.4688,0,.9375,32,32, .4);
+  ART[k] = {top, side, icon:c.toDataURL()};
+}
+
+function drawInv() {
+  $('inv').innerHTML = '';
+  for (const [k,[name]] of Object.entries(TYPES)) {
+    const b = document.createElement('button');
+    b.innerHTML = `<img alt="" src="${ART[k].icon}">${name} ${save.inv[k]||0}`;
+    b.className = k===sel ? 'on' : '';
+    b.onclick = () => { sel = k; removing = false; $('del').className=''; drawInv(); };
+    $('inv').appendChild(b);
+  }
+}
+
+/* Level, Aufgaben, Sounds */
+save.xp = save.xp || 0; save.q = save.q || {i:0, n:0};
+const QUESTS = [['get',8,'Sammle Blöcke'],['pet',2,'Streichle Tiere'],['place',10,'Setze Blöcke'],['craft',3,'Stelle Rezept-Blöcke her'],['get',20,'Sammle Blöcke']];
+let audio, muted = false, pets = [];
+function beep(...notes) {
+  const A = window.AudioContext || window.webkitAudioContext;
+  if (muted || !A) return;
+  audio = audio || new A(); audio.resume();
+  notes.forEach((f,i) => {
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime+i*0.09;
+    o.type = 'triangle'; o.frequency.value = f;
+    g.gain.setValueAtTime(0.15,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.15);
+    o.connect(g); g.connect(audio.destination); o.start(t); o.stop(t+0.16);
+  });
+}
+const level = () => Math.floor(save.xp/30)+1;
+function hud() {
+  const [,need,text] = QUESTS[save.q.i % QUESTS.length];
+  $('stat').textContent = `Lv ${level()}`;
+  $('quest').textContent = `🎯 ${text}: ${save.q.n}/${need} · XP ${save.xp%30}/30`;
+}
+function progress(kind, amount=1, xp=0) {
+  const before = level(), [type,need] = QUESTS[save.q.i % QUESTS.length];
+  save.xp += xp;
+  if (type===kind) save.q.n = Math.min(need, save.q.n+amount);
+  if (save.q.n >= need) {
+    save.q = {i:save.q.i+1, n:0}; save.xp += 10; save.inv.gold = (save.inv.gold||0)+1;
+    say('Aufgabe geschafft! +10 XP und 1 Gold.'); beep(523,659,784);
+  }
+  if (level() > before) { say(`Level ${level()} erreicht!`); beep(523,659,784,1047); if (navigator.vibrate) navigator.vibrate(150); }
+  store(); drawInv(); hud();
+}
+const RECIPES = {bretter:[{holz:1},4], ziegel:[{erde:2,stein:1},2], steinziegel:[{stein:4},4], glas:[{sand:3},2],
+  sandstein:[{sand:4},2], moos:[{stein:1,gras:1},1], schnee:[{wasser:1,sand:1},2], eis:[{wasser:3},1], lampe:[{gold:1,glas:1},1],
+  buecher:[{bretter:4,holz:1},1], tnt:[{sand:4,kohle:3},1], regen:[{ziegel:1,glas:1,moos:1,gold:1},3], kristall:[{diamant:1,glas:2},2]};
+function drawCraft() {
+  $('craft').innerHTML = '';
+  for (const [out,[cost,count]] of Object.entries(RECIPES)) {
+    const b = document.createElement('button');
+    b.textContent = `${count}× ${TYPES[out][0]} ← ` + Object.entries(cost).map(([k,n]) => `${n}× ${TYPES[k][0]}`).join(' + ');
+    b.disabled = Object.entries(cost).some(([k,n]) => (save.inv[k]||0) < n);
+    b.style.opacity = b.disabled ? 0.45 : 1;
+    b.onclick = () => {
+      for (const [k,n] of Object.entries(cost)) save.inv[k] -= n;
+      save.inv[out] = (save.inv[out]||0)+count; say(`${TYPES[out][0]} hergestellt.`); beep(440,660);
+      progress('craft',1,3); drawCraft();
+    };
+    $('craft').appendChild(b);
+  }
+}
+$('tCraft').onclick = () => { $('craft').hidden = !$('craft').hidden; drawCraft(); };
+$('snd').onclick = () => { muted = !muted; $('snd').textContent = muted ? '🔇' : '🔊'; };
+
+/* Tiere */
+function spawnPet() {
+  const [icon,sound] = [['🐑',300],['🐔',700],['🐷',220]][Math.random()*3|0];
+  const lat = pos.lat+(Math.random()-0.5)*0.0009, lng = pos.lng+(Math.random()-0.5)*0.0014;
+  const p = {m:L.marker([lat,lng], {icon:L.divIcon({className:'pet', iconSize:[40,40], html:icon})}).addTo(map)};
+  p.m.on('click', () => {
+    if (map.distance(pos, p.m.getLatLng()) > REACH) return say('Das Tier ist noch zu weit weg.');
+    p.m.remove(); pets = pets.filter(x => x!==p);
+    const k = ['holz','erde','sand','stein'][Math.random()*4|0];
+    save.inv[k] = (save.inv[k]||0)+2; beep(sound, sound*1.3); say(`${icon} Geschenk: 2 ${TYPES[k][0]}.`);
+    progress('pet',1,4);
+  });
+  pets.push(p);
+}
+setInterval(() => pets.forEach(p => {
+  const l = p.m.getLatLng();
+  p.m.setLatLng([l.lat+(Math.random()-0.5)*0.00006, l.lng+(Math.random()-0.5)*0.00009]);
+}), 2000);
+
+/* Karte */
+let map, me, circle, pos = null, spawns = [], watch = null;
+if (window.L) {
+  map = L.map('map').setView([51.16,10.45], 6);
+  if (location.protocol.startsWith('http')) L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, referrerPolicy:'strict-origin-when-cross-origin', attribution:'© OpenStreetMap'}).addTo(map);
+} else say('Karte konnte nicht geladen werden. Internet prüfen.');
+
+function spawn() {
+  const keys = ['gras','erde','stein','holz','sand','wasser','kohle'];
+  const a = Math.random()*Math.PI*2, d = 10 + Math.random()*90;
+  const lat = pos.lat + Math.cos(a)*d/111320;
+  const lng = pos.lng + Math.sin(a)*d/(111320*Math.cos(pos.lat*Math.PI/180));
+  const type = Math.random()<0.02 ? 'diamant' : Math.random()<0.05 ? 'gold' : keys[Math.floor(Math.random()*keys.length)];
+  const s = {type, m:L.marker([lat,lng], {icon:L.divIcon({className:'', iconSize:[34,34],
+    html:`<img class="drop" alt="${TYPES[type][0]}" src="${ART[type].icon}">`})}).addTo(map)};
+  s.m.on('click', () => collect(s));
+  spawns.push(s);
+}
+function collect(s) {
+  const d = map.distance(pos, s.m.getLatLng());
+  if (d > REACH) return say(`Noch ${Math.round(d-REACH)} m näher ran.`);
+  const n = 1 + Math.floor(Math.random()*3);
+  save.inv[s.type] = (save.inv[s.type]||0) + n;
+  s.m.remove(); spawns = spawns.filter(x => x!==s);
+  say(`+${n} ${TYPES[s.type][0]} gesammelt.`); beep(660,880); progress('get',n,n);
+}
+function move(lat, lng) {
+  if (!map) return;
+  const first = !pos;
+  pos = L.latLng(lat, lng);
+  if (first) {
+    me = L.circleMarker(pos, {radius:8, color:'#fff', fillColor:'#e8552d', fillOpacity:1}).addTo(map);
+    circle = L.circle(pos, {radius:REACH, color:'#e8552d', weight:2}).addTo(map);
+    map.setView(pos, 18);
+  }
+  me.setLatLng(pos); circle.setLatLng(pos); map.panTo(pos);
+  spawns = spawns.filter(s => { const near = map.distance(pos, s.m.getLatLng()) < 200; if (!near) s.m.remove(); return near; });
+  while (spawns.length < 12) spawn();
+  pets = pets.filter(p => { const near = map.distance(pos, p.m.getLatLng()) < 200; if (!near) p.m.remove(); return near; });
+  while (pets.length < 3) spawnPet();
+}
+$('gps').onclick = () => {
+  if (!window.isSecureContext) return say('Kein Standort: Die Seite muss über https:// geöffnet werden, nicht als Datei.');
+  if (window.self !== window.top) say('Vorschaufenster blockieren oft den Standort. Öffne den Netlify-Link direkt in Safari oder Chrome.');
+  if (!navigator.geolocation) return say('Dein Browser unterstützt keinen Standort.');
+  if (watch !== null) navigator.geolocation.clearWatch(watch);
+  if (window.self === window.top) say('Suche Standort …');
+  watch = navigator.geolocation.watchPosition(
+    p => { move(p.coords.latitude, p.coords.longitude); say(`Standort gefunden (±${Math.round(p.coords.accuracy)} m).`); },
+    e => say(e.code===1 ? 'Standort blockiert. Erlaube ihn in den Website-Einstellungen und in den Standort-Einstellungen des Handys, dann lade neu.' : 'Kein GPS-Signal. Geh ins Freie.'),
+    {enableHighAccuracy:true, timeout:20000});
+};
+/* Bauen */
+let ren, scene, cam, blocks, floor, deco, bits = [], mats = {}, stream = null, frame = 0, lastW = 0, lastH = 0, yaw = 0.8, pitch = 0.8, dist = 22;
+function mat(img) {
+  const t = new THREE.CanvasTexture(img);
+  t.magFilter = THREE.NearestFilter; t.encoding = THREE.sRGBEncoding;
+  return new THREE.MeshStandardMaterial({map:t, roughness:0.85});
+}
+function box(w,h,d,m,x,y,z,parent) {
+  const o = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), m);
+  o.position.set(x,y,z); o.castShadow = o.receiveShadow = true; parent.add(o); return o;
+}
+function init3D() {
+  if (ren || !window.THREE) return;
+  ren = new THREE.WebGLRenderer({antialias:true, alpha:true});
+  ren.setPixelRatio(Math.min(devicePixelRatio,2));
+  ren.outputEncoding = THREE.sRGBEncoding;
+  ren.shadowMap.enabled = true; ren.shadowMap.type = THREE.PCFSoftShadowMap;
+  $('build').appendChild(ren.domElement);
+  scene = new THREE.Scene();
+  cam = new THREE.PerspectiveCamera(50,1,0.1,200);
+  scene.add(new THREE.HemisphereLight(0xdff1ff,0x6b5a45,0.75));
+  const sun = new THREE.DirectionalLight(0xfff0d0,0.95); sun.position.set(9,16,6); sun.castShadow = true;
+  sun.shadow.mapSize.set(2048,2048); sun.shadow.bias = -0.0005;
+  Object.assign(sun.shadow.camera, {left:-14, right:14, top:14, bottom:-14}); scene.add(sun);
+  for (const k in TYPES) {
+    const s = mat(ART[k].side), t = mat(ART[k].top), b = k==='gras' ? mat(ART.erde.top) : t;
+    if (k==='wasser') [s,t].forEach(m => { m.transparent = true; m.opacity = 0.75; m.roughness = 0.15; });
+    if (k==='glas') [s,t].forEach(m => { m.transparent = true; m.opacity = 0.5; m.roughness = 0.1; });
+    if (k==='eis') [s,t].forEach(m => { m.transparent = true; m.opacity = 0.7; m.roughness = 0.05; });
+    if (k==='kristall') [s,t].forEach(m => { m.emissive.set(0x39d6cc); m.emissiveIntensity = 0.8; });
+    if (k==='lampe') [s,t].forEach(m => { m.emissive.set(0xffb830); m.emissiveIntensity = 0.7; });
+    if (k==='gold') [s,t].forEach(m => { m.metalness = 0.6; m.roughness = 0.3; m.emissive.set(0x3a2800); });
+    mats[k] = [s,s,t,b,s,s];
+  }
+  floor = box(SIZE,1,SIZE,[],0,-0.5,0,scene);
+  floor.material = mats.gras.map((m,i) => { const c = m.clone(); c.map = m.map.clone(); c.map.wrapS = c.map.wrapT = THREE.RepeatWrapping; c.map.repeat.set(SIZE, i===2||i===3 ? SIZE : 1); c.map.needsUpdate = true; return c; });
+  floor.castShadow = false;
+  deco = new THREE.Group(); scene.add(deco);
+  for (const [x,z] of [[-7.5,-6],[7.6,-3],[-6,7.4]]) {
+    box(2.4,1,2.4,mats.gras,x,-1,z,deco); box(0.6,2,0.6,mats.holz,x,0.5,z,deco);
+    box(2.2,1.2,2.2,mats.gras[2],x,2,z,deco); box(1.2,0.8,1.2,mats.gras[2],x,3,z,deco);
+  }
+  const white = new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, opacity:0.85});
+  for (const [x,y,z] of [[-10,9,-12],[6,11,-14],[13,8,4]]) { box(4,0.8,2,white,x,y,z,deco).castShadow = false; box(2,0.8,2,white,x+1,y+0.7,z,deco).castShadow = false; }
+  blocks = new THREE.Group(); scene.add(blocks);
+  for (const [key,type] of Object.entries(save.world)) addBlock(key,type);
+  input(ren.domElement);
+}
+function addBlock(key, type, pop) {
+  const [x,y,z] = key.split(',').map(Number);
+  const m = box(1,1,1,mats[type],x+0.5,y+0.5,z+0.5,blocks);
+  m.userData.key = key; if (pop) m.scale.setScalar(0.2);
+}
+function burst(p, type) {
+  for (let i=0;i<14;i++) {
+    const m = box(0.16,0.16,0.16,mats[type],p.x,p.y,p.z,scene);
+    bits.push({m, life:40, v:new THREE.Vector3(Math.random()-0.5, Math.random(), Math.random()-0.5).multiplyScalar(0.2)});
+  }
+}
+function loop() {
+  blocks.children.forEach(b => { if (b.scale.x<1) b.scale.setScalar(Math.min(1, b.scale.x+0.1)); });
+  bits = bits.filter(b => { b.v.y -= 0.01; b.m.position.add(b.v); if (--b.life>0) return true; scene.remove(b.m); b.m.geometry.dispose(); return false; });
+  mats.wasser[0].map.offset.x = performance.now()/6000 % 1;
+  render(); frame = requestAnimationFrame(loop);
+}
+function render() {
+  if (!ren || $('build').hidden) return;
+  const w = $('build').clientWidth, h = $('build').clientHeight;
+  if (w!==lastW || h!==lastH) { ren.setSize(w,h); lastW = w; lastH = h; } cam.aspect = w/h; cam.updateProjectionMatrix();
+  cam.position.set(dist*Math.cos(pitch)*Math.sin(yaw), dist*Math.sin(pitch), dist*Math.cos(pitch)*Math.cos(yaw));
+  cam.lookAt(0,1,0);
+  ren.render(scene,cam);
+}
+function tap(e) {
+  const r = ren.domElement.getBoundingClientRect(), ray = new THREE.Raycaster();
+  ray.setFromCamera({x:(e.clientX-r.left)/r.width*2-1, y:-(e.clientY-r.top)/r.height*2+1}, cam);
+  const hit = ray.intersectObjects([floor, ...blocks.children], false)[0];
+  if (!hit) return;
+  if (removing) {
+    if (hit.object === floor) return;
+    const key = hit.object.userData.key, type = save.world[key];
+    delete save.world[key]; blocks.remove(hit.object); beep(140); hit.object.geometry.dispose(); burst(hit.object.position, type);
+    save.inv[type] = (save.inv[type]||0)+1;
+  } else {
+    if (!save.inv[sel]) return say(`Kein ${TYPES[sel][0]} mehr. Geh sammeln!`);
+    const p = hit.point.clone().addScaledVector(hit.face.normal, 0.5);
+    const x = Math.floor(p.x), y = Math.floor(p.y), z = Math.floor(p.z), h = SIZE/2;
+    const key = `${x},${y},${z}`;
+    if (x<-h || x>=h || z<-h || z>=h || y<0 || y>15 || save.world[key]) return;
+    save.world[key] = sel; save.inv[sel]--; addBlock(key, sel, true); beep(200); progress('place');
+  }
+  store(); drawInv(); render();
+}
+function input(el) {
+  const pts = new Map(); let moved = 0, multi = false;
+  el.onpointerdown = e => {
+    if (!pts.size) { moved = 0; multi = false; } else multi = true;
+    pts.set(e.pointerId, e); el.setPointerCapture(e.pointerId);
+  };
+  el.onpointermove = e => {
+    const o = pts.get(e.pointerId); if (!o) return;
+    const dx = e.clientX-o.clientX, dy = e.clientY-o.clientY;
+    if (pts.size === 2) {
+      const other = [...pts.values()].find(p => p.pointerId !== e.pointerId);
+      const before = Math.hypot(o.clientX-other.clientX, o.clientY-other.clientY);
+      const after = Math.hypot(e.clientX-other.clientX, e.clientY-other.clientY);
+      if (after) dist = Math.min(45, Math.max(8, dist*before/after));
+    } else {
+      yaw -= dx*0.008;
+      pitch = Math.min(1.45, Math.max(0.15, pitch+dy*0.006));
+    }
+    moved += Math.abs(dx)+Math.abs(dy);
+    pts.set(e.pointerId, e); render();
+  };
+  el.onpointerup = e => { pts.delete(e.pointerId); if (!pts.size && !multi && moved<8) tap(e); };
+  el.onpointercancel = e => pts.delete(e.pointerId);
+  el.onwheel = e => { e.preventDefault(); dist = Math.min(45, Math.max(8, dist+e.deltaY*0.02)); render(); };
+}
+
+/* AR: Kamerabild hinter der Bauplatte */
+function arOff() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; $('cam').hidden = true; $('ar').className = ''; $('ar').textContent = 'AR an';
+  if (deco) deco.visible = true;
+}
+$('ar').onclick = async () => {
+  if (stream) { arOff(); return say('AR aus.'); }
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    if ($('build').hidden || stream) return s.getTracks().forEach(t => t.stop());
+    stream = s; $('cam').srcObject = s; $('cam').hidden = false; await $('cam').play();
+    deco.visible = false; $('ar').className = 'on'; $('ar').textContent = 'AR aus';
+    say('AR an. Wischen dreht die Platte, zwei Finger zoomen.');
+  } catch(e) { arOff(); say('Kamera nicht verfügbar. Zugriff im Browser erlauben (HTTPS nötig).'); }
+};
+
+/* Tabs */
+function show(build) {
+  if (build && !window.THREE) return say('3D konnte nicht geladen werden. Internet prüfen.');
+  $('build').hidden = !build; $('map').hidden = build; $('craft').hidden = true; $('del').hidden = !build; $('ar').hidden = !build;
+  $('tBuild').className = build ? 'on' : ''; $('tMap').className = build ? '' : 'on';
+  if (build) { init3D(); cancelAnimationFrame(frame); loop(); say('Tippen: setzen. Wischen: drehen. Zwei Finger: zoomen.'); }
+  else { cancelAnimationFrame(frame); arOff(); if (map) map.invalidateSize(); say('Tippe auf Blöcke in deinem Kreis.'); }
+}
+$('tMap').onclick = () => show(false);
+$('tBuild').onclick = () => show(true);
+$('del').onclick = () => { removing = !removing; $('del').className = removing ? 'on' : ''; };
+addEventListener('resize', render);
+drawInv(); hud();
+$('gps').click();
+if (location.protocol === 'file:') $('quest').textContent += ' · Straßenkarte nur über einen https-Link (z. B. Netlify)';
+</script>
+</body>
+</html>
